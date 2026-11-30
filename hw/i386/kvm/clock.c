@@ -223,6 +223,9 @@ static void kvmclock_vm_state_change(void *opaque, bool running,
 
         s->runstate_paused = runstate_check(RUN_STATE_PAUSED);
 
+        if (s->freeze_tsc) {
+            kvm_invalidate_all_tsc();
+        }
         kvm_synchronize_all_tsc();
         s->tsc_saved = true;
 

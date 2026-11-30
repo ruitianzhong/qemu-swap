@@ -245,9 +245,23 @@ void kvm_synchronize_all_tsc(void)
     }
 }
 
+/*
+ * Drop the cached TSC values so that the next kvm_synchronize_all_tsc()
+ * re-reads MSR_IA32_TSC from every vCPU.  A stale env->tsc would be written
+ * back as a divergent value on cont.
+ */
+void kvm_invalidate_all_tsc(void)
+{
+    CPUState *cpu;
+
+    CPU_FOREACH(cpu) {
+        X86_CPU(cpu)->env.tsc_valid = false;
+    }
+}
+
 static inline void do_kvm_restore_tsc(CPUState *cpu, run_on_cpu_data arg)
 {
-    X86CPU *x86 = X86_CPU(cpu);
+    uint64_t tsc = *(uint64_t *)arg.host_ptr;
     struct {
         struct kvm_msrs info;
         struct kvm_msr_entry entries[1];
@@ -256,7 +270,7 @@ static inline void do_kvm_restore_tsc(CPUState *cpu, run_on_cpu_data arg)
 
     msr_data.info.nmsrs = 1;
     msr_data.entries[0].index = MSR_IA32_TSC;
-    msr_data.entries[0].data = x86->env.tsc;
+    msr_data.entries[0].data = tsc;
     ret = kvm_vcpu_ioctl(cpu, KVM_SET_MSRS, &msr_data);
     if (ret < 0) {
         fprintf(stderr, "KVM_SET_MSRS(MSR_IA32_TSC) failed: %s\n",
@@ -268,15 +282,53 @@ static inline void do_kvm_restore_tsc(CPUState *cpu, run_on_cpu_data arg)
  * Rewind the guest TSC offset to the value captured while the VM was stopped
  * (kvm_synchronize_all_tsc), so that the time spent paused is not visible to
  * RDTSC after cont.  Must run with all vCPUs stopped, before resume.
+ *
+ * KVM only treats userspace TSC writes as one synchronization if all values
+ * are within 1 second of each other (kvm_synchronize_tsc()); a stale or
+ * divergent per-vCPU env->tsc would open a new TSC generation and leave that
+ * vCPU permanently offset from its siblings.  Write the lowest captured value
+ * to every vCPU instead.
  */
 void kvm_restore_all_tsc(void)
 {
     CPUState *cpu;
+    uint64_t ref = 0, max = 0;
 
-    if (kvm_enabled()) {
-        CPU_FOREACH(cpu) {
-            run_on_cpu(cpu, do_kvm_restore_tsc, RUN_ON_CPU_NULL);
+    if (!kvm_enabled()) {
+        return;
+    }
+
+    CPU_FOREACH(cpu) {
+        uint64_t tsc = X86_CPU(cpu)->env.tsc;
+
+        if (!tsc) {
+            continue;
         }
+        if (!ref || tsc < ref) {
+            ref = tsc;
+        }
+        if (tsc > max) {
+            max = tsc;
+        }
+    }
+
+    /*
+     * KVM interprets a host-initiated write of zero as "join the current TSC
+     * generation", not as "set TSC to zero", so it cannot rewind time.  If no
+     * vCPU has a value there is nothing to restore.
+     */
+    if (!ref) {
+        return;
+    }
+
+    if (max - ref >= 1000000000ULL) {
+        fprintf(stderr, "kvm: vCPU TSC skew %" PRIu64 " ms,"
+                " restoring all vCPUs to %" PRIu64 "\n",
+                (max - ref) / 1000000, ref);
+    }
+
+    CPU_FOREACH(cpu) {
+        run_on_cpu(cpu, do_kvm_restore_tsc, RUN_ON_CPU_HOST_PTR(&ref));
     }
 }
 
