@@ -245,6 +245,41 @@ void kvm_synchronize_all_tsc(void)
     }
 }
 
+static inline void do_kvm_restore_tsc(CPUState *cpu, run_on_cpu_data arg)
+{
+    X86CPU *x86 = X86_CPU(cpu);
+    struct {
+        struct kvm_msrs info;
+        struct kvm_msr_entry entries[1];
+    } msr_data = {};
+    int ret;
+
+    msr_data.info.nmsrs = 1;
+    msr_data.entries[0].index = MSR_IA32_TSC;
+    msr_data.entries[0].data = x86->env.tsc;
+    ret = kvm_vcpu_ioctl(cpu, KVM_SET_MSRS, &msr_data);
+    if (ret < 0) {
+        fprintf(stderr, "KVM_SET_MSRS(MSR_IA32_TSC) failed: %s\n",
+                strerror(-ret));
+    }
+}
+
+/*
+ * Rewind the guest TSC offset to the value captured while the VM was stopped
+ * (kvm_synchronize_all_tsc), so that the time spent paused is not visible to
+ * RDTSC after cont.  Must run with all vCPUs stopped, before resume.
+ */
+void kvm_restore_all_tsc(void)
+{
+    CPUState *cpu;
+
+    if (kvm_enabled()) {
+        CPU_FOREACH(cpu) {
+            run_on_cpu(cpu, do_kvm_restore_tsc, RUN_ON_CPU_NULL);
+        }
+    }
+}
+
 static struct kvm_cpuid2 *try_get_cpuid(KVMState *s, int max)
 {
     struct kvm_cpuid2 *cpuid;

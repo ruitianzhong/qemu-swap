@@ -50,6 +50,12 @@ struct KVMClockState {
     /* whether the 'clock' value was obtained in a host with
      * reliable KVM_GET_CLOCK */
     bool clock_is_reliable;
+
+    /* x-freeze-tsc: rewind the guest TSC offset on cont so that the
+     * pause duration is not visible to RDTSC.  tsc_saved is set when
+     * the guest TSC was captured while stopping. */
+    bool freeze_tsc;
+    bool tsc_saved;
 };
 
 struct pvclock_vcpu_time_info {
@@ -193,6 +199,16 @@ static void kvmclock_vm_state_change(void *opaque, bool running,
             abort();
         }
 
+        /*
+         * x-freeze-tsc: put the guest TSC back to the value captured while
+         * stopping, so RDTSC does not see the pause duration.  vCPUs are
+         * still stopped here (resume_all_vcpus() runs after vm_state_notify).
+         */
+        if (s->freeze_tsc && s->tsc_saved) {
+            kvm_restore_all_tsc();
+            s->tsc_saved = false;
+        }
+
         if (!cap_clock_ctrl) {
             return;
         }
@@ -208,6 +224,7 @@ static void kvmclock_vm_state_change(void *opaque, bool running,
         s->runstate_paused = runstate_check(RUN_STATE_PAUSED);
 
         kvm_synchronize_all_tsc();
+        s->tsc_saved = true;
 
         kvm_update_clock(s);
         /*
@@ -308,6 +325,7 @@ static const VMStateDescription kvmclock_vmsd = {
 static Property kvmclock_properties[] = {
     DEFINE_PROP_BOOL("x-mach-use-reliable-get-clock", KVMClockState,
                       mach_use_reliable_get_clock, true),
+    DEFINE_PROP_BOOL("x-freeze-tsc", KVMClockState, freeze_tsc, false),
     DEFINE_PROP_END_OF_LIST(),
 };
 
