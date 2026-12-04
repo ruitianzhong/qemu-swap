@@ -418,6 +418,46 @@ static bool read_all(int fd, void *buf, size_t len)
     return true;
 }
 
+/* Read exactly total bytes with readv into the scattered iovec buffers.
+ * Short reads advance over the iovec array; returns false on error/EOF. */
+static bool readv_all(int fd, struct iovec *iov, int iovcnt, size_t total,
+                      const char *path)
+{
+    size_t done = 0;
+
+    while (done < total) {
+        ssize_t r = readv(fd, iov, iovcnt);
+        size_t skip;
+
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            error_report("dirty-save: readv %s: %s", path, strerror(errno));
+            return false;
+        }
+        if (r == 0) {
+            error_report("dirty-save: unexpected EOF in %s", path);
+            errno = EIO;
+            return false;
+        }
+        done += r;
+        skip = r;
+        while (skip > 0) {
+            if (skip >= iov->iov_len) {
+                skip -= iov->iov_len;
+                iov++;
+                iovcnt--;
+            } else {
+                iov->iov_base = (uint8_t *)iov->iov_base + skip;
+                iov->iov_len -= skip;
+                skip = 0;
+            }
+        }
+    }
+    return true;
+}
+
 /* Record the first failure of a save-dirty pause.  stats may be NULL. */
 static void stats_set_error(SaveDirtyPauseStats *stats,
                             const char *fmt, ...) G_GNUC_PRINTF(2, 3);
@@ -850,10 +890,79 @@ out:
                 direct ? "on" : "off");
 }
 
+/* Restore one RAMBlock's saved slots from fd with readv.  Consecutive set
+ * slots are coalesced into a single iovec (contiguous in RAM, and packed
+ * contiguously in the snapshot file), and the resulting iovec array is
+ * flushed in batches of at most dirty_save_batch bytes per readv. */
+static bool restore_block_data(int fd, RAMBlock *rb, const uint8_t *slot_map,
+                               uint64_t slots, uint64_t psz, uint64_t nsave,
+                               uint64_t *restored_pages,
+                               uint64_t *restored_bytes,
+                               uint64_t *readv_calls, const char *path)
+{
+    struct iovec iov[SNAP_MAX_IOV];
+    uint64_t slot = 0, pages = 0, calls = 0;
+    int cnt = 0;
+    size_t batch = 0;
+
+    while (slot < slots) {
+        uint64_t run_start;
+        uint8_t *base;
+        size_t run_bytes;
+
+        if (!(slot_map[slot / 8] & (1u << (slot % 8)))) {
+            slot++;
+            continue;
+        }
+        run_start = slot;
+        while (slot < slots &&
+               (slot_map[slot / 8] & (1u << (slot % 8)))) {
+            slot++;
+        }
+        pages += slot - run_start;
+        base = rb->host + run_start * psz;
+        run_bytes = (slot - run_start) * psz;
+
+        while (run_bytes) {
+            size_t chunk = MIN(run_bytes, dirty_save_batch);
+
+            if (cnt == SNAP_MAX_IOV ||
+                (cnt > 0 && batch + chunk > dirty_save_batch)) {
+                if (!readv_all(fd, iov, cnt, batch, path)) {
+                    return false;
+                }
+                calls++;
+                cnt = 0;
+                batch = 0;
+            }
+            iov[cnt].iov_base = base;
+            iov[cnt].iov_len = chunk;
+            cnt++;
+            batch += chunk;
+            base += chunk;
+            run_bytes -= chunk;
+        }
+    }
+    if (cnt) {
+        if (!readv_all(fd, iov, cnt, batch, path)) {
+            return false;
+        }
+        calls++;
+    }
+    if (pages != nsave) {
+        error_report("dirty-save: block slot count mismatch in %s", path);
+        return false;
+    }
+    *restored_pages += pages;
+    *restored_bytes += pages * psz;
+    *readv_calls += calls;
+    return true;
+}
+
 void save_dirty_resume(void)
 {
     SnapHeader h;
-    uint64_t restored_bytes = 0, restored_pages = 0;
+    uint64_t restored_bytes = 0, restored_pages = 0, readv_calls = 0;
     gint64 t0;
     char *path;
     int fd;
@@ -961,17 +1070,12 @@ void save_dirty_resume(void)
         }
 
         if (rb) {
-            for (slot = 0; slot < slots; slot++) {
-                if (!(slot_map[slot / 8] & (1u << (slot % 8)))) {
-                    continue;
-                }
-                if (!read_all(fd, rb->host + slot * m.psz, m.psz)) {
-                    g_free(slot_map);
-                    g_free(idstr);
-                    goto fail;
-                }
-                restored_pages++;
-                restored_bytes += m.psz;
+            if (!restore_block_data(fd, rb, slot_map, slots, m.psz, m.nsave,
+                                    &restored_pages, &restored_bytes,
+                                    &readv_calls, path)) {
+                g_free(slot_map);
+                g_free(idstr);
+                goto fail;
             }
         }
 
@@ -987,8 +1091,10 @@ void save_dirty_resume(void)
     g_free(path);
 
     fprintf(stderr, "dirty-save: resume: %u blocks, %" PRIu64
-                " pages restored (%" PRIu64 " KB), took %" G_GINT64_FORMAT " us\n",
+                " pages restored (%" PRIu64 " KB) with %" PRIu64
+                " readv calls, took %" G_GINT64_FORMAT " us\n",
                 h.block_count, restored_pages, restored_bytes >> 10,
+                readv_calls,
                 g_get_monotonic_time() - t0);
     return;
 
