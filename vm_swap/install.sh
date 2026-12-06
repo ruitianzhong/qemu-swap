@@ -14,9 +14,9 @@ if ! command -v apt-get >/dev/null 2>&1; then
     exit 1
 fi
 
-APT=(apt-get)
+APT=(env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get)
 if [[ $EUID -ne 0 ]]; then
-    APT=(sudo apt-get)
+    APT=(sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get)
 fi
 
 echo "==> Updating package indexes"
